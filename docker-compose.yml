@@ -8,6 +8,9 @@ services:
     environment:
       - DATABASE_PATH=/data/jupiter_fresh.db
       - UPLOAD_DIR=/data/uploads
+      - RAZORPAY_KEY_ID=${RAZORPAY_KEY_ID}
+      - RAZORPAY_KEY_SECRET=${RAZORPAY_KEY_SECRET}
+      - RAZORPAY_WEBHOOK_SECRET=${RAZORPAY_WEBHOOK_SECRET}
     volumes:
       - /var/jupiter_fresh_data:/data
     restart: unless-stopped

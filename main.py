@@ -164,56 +164,58 @@ def save_upload_file(upload_file: UploadFile) -> str:
 
 # --- RAZORPAY PAYMENT GATEWAY API ---
 
-RAZORPAY_KEY_ID = os.environ.get("RAZORPAY_KEY_ID", "rzp_test_5W9Z3kK4z5Xy")
-RAZORPAY_KEY_SECRET = os.environ.get("RAZORPAY_KEY_SECRET", "dummy_secret_key")
+RAZORPAY_KEY_ID = os.environ.get("RAZORPAY_KEY_ID", "").strip()
+RAZORPAY_KEY_SECRET = os.environ.get("RAZORPAY_KEY_SECRET", "").strip()
+RAZORPAY_WEBHOOK_SECRET = os.environ.get("RAZORPAY_WEBHOOK_SECRET", "").strip()
 
-try:
-    razorpay_client = razorpay.Client(auth=(RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET))
-except Exception as e:
-    razorpay_client = None
-    print(f"Razorpay Client init notice: {e}")
+razorpay_client = None
+if RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET:
+    try:
+        razorpay_client = razorpay.Client(auth=(RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET))
+    except Exception as e:
+        razorpay_client = None
+        print(f"Razorpay Client init error: {e}")
 
 @app.get("/api/razorpay/key")
 def get_razorpay_key():
+    if not RAZORPAY_KEY_ID:
+        raise HTTPException(status_code=503, detail="Razorpay is not configured on the server")
     return {"key": RAZORPAY_KEY_ID}
 
 @app.post("/api/razorpay/create-order")
 async def create_razorpay_order(request: Request):
+    if not razorpay_client or not RAZORPAY_KEY_ID:
+        raise HTTPException(status_code=503, detail="Online payments are not configured on the server")
+
     data = await request.json()
-    amount = float(data.get("amount", 0))
+    try:
+        amount = float(data.get("amount", 0))
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="Invalid order amount")
     if amount <= 0:
         raise HTTPException(status_code=400, detail="Invalid order amount")
-    
+
     amount_in_paise = int(round(amount * 100))
     currency = data.get("currency", "INR")
-    receipt = data.get("receipt", f"receipt_{int(time.time())}")
+    receipt = str(data.get("receipt", f"receipt_{int(time.time())}"))[:40]
 
-    if razorpay_client:
-        try:
-            rzp_order = razorpay_client.order.create({
-                "amount": amount_in_paise,
-                "currency": currency,
-                "receipt": receipt,
-                "payment_capture": 1
-            })
-            return {
-                "id": rzp_order["id"],
-                "amount": rzp_order["amount"],
-                "currency": rzp_order["currency"],
-                "key": RAZORPAY_KEY_ID,
-                "isMock": False
-            }
-        except Exception as e:
-            print(f"Razorpay SDK order creation notice: {e}")
-
-    mock_order_id = f"order_{int(time.time())}_{os.urandom(4).hex()[:6]}"
-    return {
-        "id": mock_order_id,
-        "amount": amount_in_paise,
-        "currency": currency,
-        "key": RAZORPAY_KEY_ID,
-        "isMock": True
-    }
+    try:
+        rzp_order = razorpay_client.order.create({
+            "amount": amount_in_paise,
+            "currency": currency,
+            "receipt": receipt,
+            "payment_capture": 1
+        })
+        return {
+            "id": rzp_order["id"],
+            "amount": rzp_order["amount"],
+            "currency": rzp_order["currency"],
+            "key": RAZORPAY_KEY_ID,
+            "isMock": False
+        }
+    except Exception as e:
+        print(f"Razorpay SDK order creation error: {e}")
+        raise HTTPException(status_code=502, detail="Unable to create Razorpay order. Please try again.")
 
 async def save_order_internal(data: dict, db: sqlite3.Connection):
     order_id = data.get("id")
@@ -393,10 +395,18 @@ async def save_order_internal(data: dict, db: sqlite3.Connection):
 @app.post("/api/orders")
 async def create_order(request: Request, db: sqlite3.Connection = Depends(get_db)):
     data = await request.json()
+    # Force Pay on Delivery orders created via this endpoint to stay Pending
+    data["paymentMethod"] = "Pay on Delivery"
+    data["paymentStatus"] = "Pending"
+    data["razorpay_order_id"] = None
+    data["razorpay_payment_id"] = None
     return await save_order_internal(data, db)
 
 @app.post("/api/razorpay/verify-payment")
 async def verify_razorpay_payment(request: Request, db: sqlite3.Connection = Depends(get_db)):
+    if not RAZORPAY_KEY_SECRET:
+        raise HTTPException(status_code=503, detail="Razorpay secret is not configured on the server")
+
     data = await request.json()
     razorpay_order_id = data.get("razorpay_order_id")
     razorpay_payment_id = data.get("razorpay_payment_id")
@@ -404,23 +414,24 @@ async def verify_razorpay_payment(request: Request, db: sqlite3.Connection = Dep
     order_data = data.get("orderData", {})
     payment_method = data.get("paymentMethod", "Online")
 
-    if not razorpay_order_id or not razorpay_payment_id:
-        raise HTTPException(status_code=400, detail="Missing payment identification parameters")
+    if not razorpay_order_id or not razorpay_payment_id or not razorpay_signature:
+        raise HTTPException(status_code=400, detail="Missing payment verification parameters")
 
-    if razorpay_signature and RAZORPAY_KEY_SECRET != "dummy_secret_key":
-        try:
-            msg = f"{razorpay_order_id}|{razorpay_payment_id}"
-            generated_sig = hmac.new(
-                RAZORPAY_KEY_SECRET.encode('utf-8'),
-                msg.encode('utf-8'),
-                hashlib.sha256
-            ).hexdigest()
-            if generated_sig != razorpay_signature:
-                raise HTTPException(status_code=400, detail="Invalid Razorpay signature")
-        except HTTPException:
-            raise
-        except Exception as e:
-            print(f"Signature verification warning: {e}")
+    msg = f"{razorpay_order_id}|{razorpay_payment_id}"
+    generated_sig = hmac.new(
+        RAZORPAY_KEY_SECRET.encode('utf-8'),
+        msg.encode('utf-8'),
+        hashlib.sha256
+    ).hexdigest()
+    if not hmac.compare_digest(generated_sig, razorpay_signature):
+        raise HTTPException(status_code=400, detail="Invalid Razorpay signature")
+
+    # Prevent duplicate order creation for the same payment
+    cursor = db.cursor()
+    cursor.execute("SELECT id, delivery_pin FROM orders WHERE razorpay_payment_id = ?", (razorpay_payment_id,))
+    existing = cursor.fetchone()
+    if existing:
+        return {"message": "Order already recorded", "id": existing["id"], "delivery_pin": existing["delivery_pin"]}
 
     order_data["paymentMethod"] = payment_method
     order_data["paymentStatus"] = "Paid"
@@ -428,6 +439,45 @@ async def verify_razorpay_payment(request: Request, db: sqlite3.Connection = Dep
     order_data["razorpay_payment_id"] = razorpay_payment_id
 
     return await save_order_internal(order_data, db)
+
+@app.post("/api/razorpay/webhook")
+async def razorpay_webhook(request: Request, db: sqlite3.Connection = Depends(get_db)):
+    if not RAZORPAY_WEBHOOK_SECRET:
+        raise HTTPException(status_code=503, detail="Razorpay webhook secret is not configured")
+
+    raw_body = await request.body()
+    received_sig = request.headers.get("X-Razorpay-Signature", "")
+    expected_sig = hmac.new(
+        RAZORPAY_WEBHOOK_SECRET.encode('utf-8'),
+        raw_body,
+        hashlib.sha256
+    ).hexdigest()
+
+    if not received_sig or not hmac.compare_digest(expected_sig, received_sig):
+        raise HTTPException(status_code=400, detail="Invalid webhook signature")
+
+    payload = json.loads(raw_body.decode('utf-8'))
+    event = payload.get("event", "")
+    payment_entity = payload.get("payload", {}).get("payment", {}).get("entity", {})
+    rzp_order_id = payment_entity.get("order_id")
+    rzp_payment_id = payment_entity.get("id")
+
+    if rzp_order_id:
+        cursor = db.cursor()
+        if event == "payment.captured":
+            cursor.execute(
+                "UPDATE orders SET payment_status = 'Paid', razorpay_payment_id = COALESCE(razorpay_payment_id, ?) WHERE razorpay_order_id = ?",
+                (rzp_payment_id, rzp_order_id)
+            )
+            db.commit()
+        elif event == "payment.failed":
+            cursor.execute(
+                "UPDATE orders SET payment_status = 'Failed' WHERE razorpay_order_id = ? AND payment_status != 'Paid'",
+                (rzp_order_id,)
+            )
+            db.commit()
+
+    return {"status": "ok"}
 
 @app.get("/api/orders")
 def get_orders(db: sqlite3.Connection = Depends(get_db)):
