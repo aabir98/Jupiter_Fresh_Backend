@@ -518,6 +518,7 @@ async def update_order_status(order_id: str, request: Request, db: sqlite3.Conne
     eta = data.get("eta")
     pin = data.get("pin") or data.get("delivery_pin")
     payment_method = data.get("payment_method") or data.get("paymentMethod")
+    admin_override = bool(data.get("admin_override", False))
 
     cursor = db.cursor()
     
@@ -537,7 +538,7 @@ async def update_order_status(order_id: str, request: Request, db: sqlite3.Conne
     hub_id = order_row.get("hub_id")
     dp_id = order_row.get("delivery_partner_id")
 
-    if status == "Delivered":
+    if status == "Delivered" and not admin_override:
         if stored_pin and (not pin or str(pin).strip() != str(stored_pin).strip()):
             raise HTTPException(status_code=400, detail="Wrong Delivery Pin. Ask Delivery Pin from customer")
 
@@ -575,6 +576,7 @@ async def update_order_status(order_id: str, request: Request, db: sqlite3.Conne
     db.commit()
     
     # Auto-assign queued orders
+    reassigned_order_id = None
     if status in ["Delivered", "Cancelled"] and dp_id and hub_id:
         cursor.execute("SELECT COUNT(*) as active FROM orders WHERE delivery_partner_id = ? AND status NOT IN ('Delivered', 'Cancelled')", (dp_id,))
         if cursor.fetchone()["active"] == 0:
@@ -583,10 +585,17 @@ async def update_order_status(order_id: str, request: Request, db: sqlite3.Conne
             if next_order:
                 cursor.execute("UPDATE orders SET delivery_partner_id = ? WHERE id = ?", (dp_id, next_order["id"]))
                 db.commit()
+                reassigned_order_id = next_order["id"]
     if cursor.rowcount == 0:
         raise HTTPException(status_code=404, detail="Order not found")
     
-    return {"message": "Order status updated successfully", "id": order_id, "status": status, "eta": eta}
+    return {
+        "message": "Order status updated successfully",
+        "id": order_id,
+        "status": status,
+        "eta": eta,
+        "reassigned_order_id": reassigned_order_id
+    }
 
 @app.delete("/api/admin/orders/all")
 def delete_all_orders(db: sqlite3.Connection = Depends(get_db)):
@@ -1616,7 +1625,7 @@ def get_delivery_partners_performance(
         dp_id = dp["id"]
         
         # Get active orders
-        cursor.execute("SELECT id, status, date FROM orders WHERE delivery_partner_id = ? AND status NOT IN ('Delivered', 'Cancelled')", (dp_id,))
+        cursor.execute("SELECT id, status, date, grandTotal, payment_method, payment_status FROM orders WHERE delivery_partner_id = ? AND status NOT IN ('Delivered', 'Cancelled')", (dp_id,))
         dp["active_orders"] = [dict(row) for row in cursor.fetchall()]
         dp["status"] = "Busy" if len(dp["active_orders"]) > 0 else "Free"
         
